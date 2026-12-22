@@ -6,8 +6,6 @@ From Rookie ball to the majors, plus the summer, fall, and winter leagues, keep 
 
 ![Live MLB Scores Plugin](https://img.shields.io/badge/Stream%20Deck-Plugin-blue) ![Version](https://img.shields.io/badge/version-2.0.2.0-green) [![Elgato Marketplace](https://img.shields.io/badge/Elgato-Marketplace-black)](https://marketplace.elgato.com/product/live-mlb-scores-fbafac13-4e61-4452-b677-5e60fea52639)
 
-> **2.0 is in pre-release.** The Elgato Marketplace still has version 1.0.33 until 2.0 is approved. Want to try 2.0 now? Grab **`Live MLB Scores.streamDeckPlugin`** from the [Releases](../../releases) page. Your existing Live MLB Scores keys keep their team and settings when you upgrade.
-
 <!-- VIDEO: clickable thumbnail linking to the YouTube walkthrough (needs the video ID):
 [![Watch the walkthrough](https://img.youtube.com/vi/VIDEO_ID/maxresdefault.jpg)](https://youtu.be/VIDEO_ID) -->
 
@@ -152,12 +150,12 @@ Older updates: see the full version history in [CHANGELOG.md](CHANGELOG.md).
 
 ## Installation
 
-**From the Elgato Marketplace (once 2.0 is approved)**
+**From the Elgato Marketplace (recommended)**
 
 1. Open **[Live MLB Scores on the Elgato Marketplace](https://marketplace.elgato.com/product/live-mlb-scores-fbafac13-4e61-4452-b677-5e60fea52639)** and install it.
 2. You'll find it in the Stream Deck action list under **Live MLB Scores**, with two actions: **Live MLB Scores** and **Live MLB Scoreboard**.
 
-**Manual install (pre-release)**
+**Manual install**
 
 1. Download **`Live MLB Scores.streamDeckPlugin`** from the [Releases](../../releases) page.
 2. Double-click it, and Stream Deck takes care of the rest.
