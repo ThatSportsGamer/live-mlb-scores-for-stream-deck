@@ -266,6 +266,8 @@ This plugin is not affiliated with, endorsed by, or sponsored by Major League Ba
 
 Created by **T.J. Lauerman aka ThatSportsGamer**
 
+Designed, tested, and maintained by ThatSportsGamer, with AI-assisted development using Anthropic's Claude.
+
 Created with Claude Cowork by Anthropic
 
 Data provided by the [MLB Stats API](https://statsapi.mlb.com)
