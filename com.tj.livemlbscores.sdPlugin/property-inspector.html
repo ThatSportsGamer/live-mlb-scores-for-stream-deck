@@ -402,6 +402,7 @@
             { key: 'L595', label: 'Australian Baseball League (ABL)', tag: 'ABL' },
             { key: 'L131', label: 'Dominican winter league (LIDOM)', tag: 'LIDOM' },
             { key: 'L132', label: 'Mexican Pacific League (LMP)', tag: 'LMP' },
+            { key: 'L900000', label: 'Nicaragua (APBN)', tag: 'APBN' },
             { key: 'L133', label: 'Puerto Rican winter league (LBPRC)', tag: 'LBPRC' },
             { key: 'L135', label: 'Venezuelan winter league (LVBP)', tag: 'LVBP' },
             { key: 'L162', label: 'Caribbean Series', tag: 'CS' } ] }
@@ -417,6 +418,18 @@
     //  MLB.com Gameday instead of MiLB.com for everything outside the four full-season levels
     var MLBCOM_LEAGUES = { 131: 1, 132: 1, 135: 1, 133: 1, 595: 1, 162: 1, 121: 1, 124: 1, 130: 1, 5536: 1, 565: 1, 120: 1 };
     //  no stream we can open — the stream option is greyed out with this note (Custom Link still works)
+    // Nicaragua (APBN) isn't in MLB's data, so its six clubs are listed here. Ids and codes must match plugin.js.
+    var APBN_LEAGUE_ID = 900000;
+    var APBN_NOTE = "The stream opens the game's YouTube video once it starts, if the league has posted one. It may not play in every country. The league's site is in Spanish.";
+    var APBN_TEAMS = [
+        [900001, 'BOE', 'Indios del Bóer', 'Indios'], [900002, 'DAN', 'Dantos de Managua', 'Dantos'],
+        [900003, 'GIG', 'Gigantes de Rivas', 'Gigantes'], [900004, 'LEO', 'Leones de León', 'Leones'],
+        [900005, 'TIG', 'Tigres de Chinandega', 'Tigres'], [900006, 'TRE', 'Tren del Norte', 'Tren']
+    ].map(function(t) {
+        return { id: t[0], abbr: t[1], altAbbr: t[1].toLowerCase(), clubSlug: '', name: t[2], teamName: t[3], slug: '',
+                 sportId: 17, level: 'L' + APBN_LEAGUE_ID, leagueId: APBN_LEAGUE_ID, leagueName: 'Nicaragua (APBN)',
+                 parentOrgId: t[0], parentOrgName: '' };
+    });
     var ABL_LEAGUE_ID = 595;
     var ABL_STREAM_NOTE = "MLB.TV and Baseball+ both carry ABL games. Baseball+ needs an ABL or team pass, except for its free games.";
     var NO_STREAM_LEAGUES = {
@@ -529,7 +542,7 @@
                         parentOrgId:  hasParent ? (isMlb ? t.id : (t.parentOrgId || 0)) : 0,
                         parentOrgName: hasParent ? (isMlb ? t.name : (t.parentOrgName || '')) : ''
                     };
-                }).sort(function(a, b) { return a.name.localeCompare(b.name); });
+                }).concat(APBN_TEAMS).sort(function(a, b) { return a.name.localeCompare(b.name); });
 
                 teamsReady = true;
                 setStatus('');
@@ -563,10 +576,12 @@
     // Matches on team name, mascot name, abbreviation, or MLB parent org name — so
     // searching "Braves" surfaces every affiliate across all four levels, not just
     // teams whose own name contains the query.
+    // Accents don't matter: "boer" finds Bóer, "leon" finds León.
+    function fold(str) { return String(str || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(); }
     function getMatches(query) {
-        var q = query.toLowerCase().trim();
+        var q = fold(query).trim();
         if (!q) return [];
-        function words(str) { return String(str || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); }
+        function words(str) { return fold(str).split(/[^a-z0-9]+/).filter(Boolean); }
         function rank(t) {
             var abbr = t.abbr.toLowerCase();
             if (abbr === q || t.altAbbr === q) return 0;                    // exact abbreviation
@@ -576,7 +591,7 @@
                 var ws = words(fields[i]);
                 for (var j = 0; j < ws.length; j++) if (ws[j].indexOf(q) === 0) return 2;
             }
-            if (q.length >= 3) for (var k = 0; k < fields.length; k++) if (String(fields[k] || '').toLowerCase().indexOf(q) !== -1) return 3;
+            if (q.length >= 3) for (var k = 0; k < fields.length; k++) if (fold(fields[k]).indexOf(q) !== -1) return 3;
             return -1;
         }
         return allTeams.map(function(t) { return { t: t, r: rank(t) }; })
@@ -904,13 +919,14 @@
         var lid    = team ? team.leagueId : 0;
         var isAFL  = lid === AFL_LEAGUE_ID;
         var isMlbClub = !!team && team.sportId === 1;
+        var isAPBN = lid === APBN_LEAGUE_ID;
         var isMlbCom = !!MLBCOM_LEAGUES[lid] || isMlbClub;
         var noStream = !!NO_STREAM_LEAGUES[lid];
         var tvOpt  = document.querySelector('#linkType option[value="tv"]');
         var hint   = document.getElementById('streamHint');
-        document.querySelector('#linkType option[value="gameday"]').textContent = isMlbCom ? 'MLB Gameday (free)' : 'MiLB Gameday (free)';
+        document.querySelector('#linkType option[value="gameday"]').textContent = isAPBN ? 'Box score on the league site (free)' : isMlbCom ? 'MLB Gameday (free)' : 'MiLB Gameday (free)';
         tvOpt.textContent = noStream ? 'Live stream (not available for this league)'
-                          : isAFL ? 'AFL Live Stream (free on MLB.com)' : isMlbCom ? 'MLB.TV (subscription)' : 'MiLB.TV (subscription)';
+                          : isAPBN ? 'YouTube stream (free)' : isAFL ? 'AFL Live Stream (free on MLB.com)' : isMlbCom ? 'MLB.TV (subscription)' : 'MiLB.TV (subscription)';
         tvOpt.disabled = noStream;
         if (noStream && document.getElementById('linkType').value === 'tv') document.getElementById('linkType').value = 'gameday';
         // ABL only: a second stream option, the league's own Baseball+ site
@@ -919,7 +935,7 @@
         bpOpt.hidden = !isABL;
         bpOpt.disabled = !isABL;
         if (!isABL && document.getElementById('linkType').value === 'bplus') document.getElementById('linkType').value = 'gameday';
-        var note = noStream ? NO_STREAM_LEAGUES[lid] : isABL ? ABL_STREAM_NOTE : '';
+        var note = noStream ? NO_STREAM_LEAGUES[lid] : isABL ? ABL_STREAM_NOTE : isAPBN ? APBN_NOTE : '';
         hint.textContent = note;
         hint.style.display = note ? 'block' : 'none';
     }

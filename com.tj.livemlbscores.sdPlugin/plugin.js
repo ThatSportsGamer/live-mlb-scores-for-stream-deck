@@ -1,13 +1,14 @@
 /**
  * Live MLB Scores 2.0 — Stream Deck Plugin
  * Uses Node.js built-in modules only (net, https, crypto).
- * No npm packages required.
+ * No npm packages required. Data: the MLB Stats API; Nicaragua (APBN) from the league's site and the WBSC feed.
  */
 
 'use strict';
 
 const net    = require('net');
 const https  = require('https');
+const zlib   = require('zlib');
 const crypto = require('crypto');
 const events = require('events');
 const path   = require('path');
@@ -476,8 +477,8 @@ async function refreshKey(context) {
                     const trackedId    = parseInt(cfg.teamId, 10);
                     const trackedIsAway = game.awayId === trackedId;
                     const trackedScored = trackedIsAway ? awayScored : homeScored;
-                    const color = game.isMLB
-                        ? ((awayScored && homeScored) ? '#FFFFFF' : teamColor(awayScored ? game.awayId : game.homeId))
+                    const color = game.isMLB || game.isWinter === APBN_LEAGUE_ID
+                        ? ((awayScored && homeScored) ? '#FFFFFF' : clubColor(awayScored ? game.awayId : game.homeId))
                         : trackedScored
                             ? (PARENT_ORG_COLOR[cfg.parentOrgId] || '#FFFFFF')
                             : '#AAAAAA';
@@ -667,6 +668,8 @@ const TEAMS = {
 const teamAbbr  = (id, name) => TEAMS[id]?.abbr || (name && name.length <= 7 ? name : 'MLB');
 const teamSlug  = id => TEAMS[id]?.slug  || '';
 const teamColor = id => TEAMS[id]?.color || '#FFFFFF';
+// MLB clubs and the Nicaraguan clubs (their colors join PARENT_ORG_COLOR below) flash their own color
+const clubColor = id => TEAMS[id]?.color || PARENT_ORG_COLOR[id] || '#FFFFFF';
 const teamName  = id => TEAMS[id]?.name  || teamAbbr(id);
 
 // MLB clubs have fixed ids 108-147/158 (+159/160 All-Star); MiLB / winter ids never overlap.
@@ -733,6 +736,7 @@ function buildGameUrl(game, linkType, teamId, customUrl) {
     if (game && game.isMLB) return buildMlbGameUrl(game, linkType, customUrl);
     customUrl = normalizeCustomUrl(customUrl);
     if (!game || !game.gamePk) return 'https://www.milb.com';
+    if (game.isWinter === APBN_LEAGUE_ID) return buildApbnGameUrl(game, linkType, customUrl);
     // Winter leagues: MLB.com Gameday for everything (it also follows a postponed
     // game's reassigned gamePk), MLB.TV for the stream option once the game starts
     if (game.isWinter) {
@@ -978,7 +982,7 @@ const AFL_LEAGUE_ID = 119;
 // summer leagues (5536 MLB Draft League, 565 Cape Cod, 120 Appalachian), added 1.0.39.0.
 // 133 Puerto Rico and 595 Australia added in 2.0. Australia streams on MLB.TV (featured videos, like LMP and
 // LIDOM) and on the league's own Baseball+ site (see resolveBplusStreamUrl); Puerto Rico has no stream link.
-const WINTER_LEAGUE_IDS = [131, 132, 135, 133, 595, 162, 121, 124, 130, 5536, 565, 120];
+const WINTER_LEAGUE_IDS = [131, 132, 135, 133, 595, 162, 121, 124, 130, 5536, 565, 120, 900000];   // 900000 = Nicaragua (APBN_LEAGUE_ID)
 // isWinter holds the league id (truthy) so links can tell the leagues apart
 const isWinterLeague = id => WINTER_LEAGUE_IDS.includes(id) ? id : false;
 // Leagues with no stream we can open — the stream option opens Gameday instead:
@@ -1077,7 +1081,7 @@ function isStale(context) {
     return false;
 }
 
-function cachedJson(url, ttlMs = FETCH_TTL_MS) {
+function cachedJson(url, ttlMs = FETCH_TTL_MS, fetcher = httpsGetJson) {
     const scope = depScope.getStore();
     if (scope) scope.add(url);
     const now = Date.now();
@@ -1088,7 +1092,7 @@ function cachedJson(url, ttlMs = FETCH_TTL_MS) {
     for (const [u, v] of jsonCache) if (now - v.at > STALE_MAX_MS) jsonCache.delete(u);
     for (const [u, v] of jsonGood)  if (now - v.at > STALE_MAX_MS) jsonGood.delete(u);
 
-    const promise = httpsGetJson(url).then(data => {
+    const promise = fetcher(url).then(data => {
         jsonGood.set(url, { at: Date.now(), data });
         if (jsonFails.delete(url)) log('Feed answering again — data live');
         return data;
@@ -1211,9 +1215,330 @@ function pickSlate(data, today) {
     return { ...(data || {}), dates: use ? [use] : [] };
 }
 
-// Dispatch on the key's team: MLB club or minor/winter/etc. team
+
+// ── Nicaragua (APBN) ──────────────────────────────────────────────────────────
+// The one league here that MLB's Stats API doesn't carry. Its site runs on the WBSC's
+// platform, which has two unofficial, undocumented sources (checked 2026-12-24):
+//  1. the league's schedule page: every game of the season as JSON inside the HTML
+//     (data-page="…"). About 65 KB gzipped, cached for 60 s by the site, so it is read at
+//     most once a minute, and only every 5 minutes when no game is on or about to start.
+//     Never send X-Inertia headers: the site's cache would hand our JSON to its visitors.
+//  2. the live play feed: gamedata/<id>/latest.json holds the newest play's number and
+//     play<N>.json the situation. 404 until a game starts. Read only for games on or due.
+// Both are turned into the Stats API's schedule shape right here (apbnDays), so everything
+// after that (parseSchedule, key drawing, flashes, boards) is the code the other leagues use.
+// An APBN failure stays here too: its own cache entry, its own dot / Err.
+//
+// The league and team ids are ours (the WBSC's team ids change each season, so teams are
+// matched by code); 900000 and up is far above any Stats API id. Must match both panels.
+const APBN_LEAGUE_ID = 900000;
+const APBN_TEAMS = {   // colors: each club's official logo, primary color
+    BOE: { id: 900001, name: 'Indios del Bóer',      short: 'Indios',   color: '#AD0B32' },
+    DAN: { id: 900002, name: 'Dantos de Managua',    short: 'Dantos',   color: '#B51C22' },
+    GIG: { id: 900003, name: 'Gigantes de Rivas',    short: 'Gigantes', color: '#EE7D00' },
+    LEO: { id: 900004, name: 'Leones de León',       short: 'Leones',   color: '#EEBE53' },
+    TIG: { id: 900005, name: 'Tigres de Chinandega', short: 'Tigres',   color: '#C39B2C' },
+    TRE: { id: 900006, name: 'Tren del Norte',       short: 'Tren',     color: '#C31718' },
+};
+// These clubs have no MLB parent, so each one is its own "parent org": the flash, fireworks
+// and Scoreboard colors then work the same way they do for an affiliate.
+for (const t of Object.values(APBN_TEAMS)) PARENT_ORG_COLOR[t.id] = t.color;
+const isApbnTeamId = id => Object.values(APBN_TEAMS).some(t => t.id === Number(id));
+
+const APBN_SITE       = 'https://www.laprofesionalapbn.com.ni/es';
+const APBN_KNOWN_SLUG = 'xxii-campeonato-claro-de-beisbol-nicaragueense-2026-2027';
+const APBN_LIVE_FEED  = 'https://game.wbsc.org/gamedata/';
+const APBN_UA         = 'LiveMLBScores/2.1';
+const APBN_PAGE_MS    = 60_000;               // a game is on or due
+const APBN_IDLE_MS    = 5 * 60_000;           // nothing on
+const APBN_LIVE_MS    = 25_000;               // one live read per game per 30 s poll, shared by every key
+const APBN_BACKTRACK_MS = 3 * 60_000;         // believe an earlier play only after this long
+const APBN_LIVE_TIMEOUT_MS = 8_000;           // a slow live feed can't hold up the keys for long
+const APBN_SLUG_MS    = 6 * 3600_000;
+const APBN_MAX_BYTES  = 8 * 1024 * 1024;
+const APBN_DUE_BEFORE_MS = 5 * 60_000;        // start checking the live feed just before the listed start
+const APBN_DUE_AFTER_MS  = 4 * 3600_000;      // still "scheduled" this long after the start: stop asking
+const APBN_LIVE_MAX_MS   = 14 * 3600_000;     // still "live" this long after the start: not believable
+// gamestatus values, from the league site's own code
+const APBN_STATUS = { CANCELED: -3, SUSPENDED: -2, POSTPONED: -1, PREVIEW: 0, LIVE: 1, UNOFFICIAL: 2, OFFICIAL: 3, FORFEIT: 4 };
+
+let   apbnSlug     = APBN_KNOWN_SLUG;         // the season's address; changes every year
+let   apbnSlugAt   = 0;
+let   apbnGames    = [];                      // last good page, trimmed (for the poll rate and key presses)
+let   apbnPageFail = null;                    // { at, err }: a failed page read also waits its minute
+const apbnLive     = new Map();               // game id -> { at, promise, play, snap, backAt }
+const apbnSeen     = new Map();               // game id -> { at, snap }  newest score shown so far
+const apbnOdd      = new Set();               // unknown values already logged
+
+const apbnUrl = slug => APBN_SITE + '/events/' + slug + '/schedule-and-results';
+const apbnScheduleUrl = () => apbnUrl(apbnSlug);
+function apbnLogOnce(what) { if (apbnOdd.has(what) || apbnOdd.size > 200) return; apbnOdd.add(what); log('APBN:', what); }
+
+// GET as text, gunzipped. Resolves { status, body }; settles once, whole request capped.
+function apbnGet(url, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        let settled = false, deadline = null;
+        const settle = (fn, v) => { if (settled) return; settled = true; clearTimeout(deadline); fn(v); };
+        const req = https.get(url, { headers: { 'User-Agent': APBN_UA, 'Accept-Encoding': 'gzip' } }, res => {
+            if (res.statusCode !== 200) { res.resume(); return settle(resolve, { status: res.statusCode, body: '' }); }
+            const parts = []; let size = 0;
+            res.on('data', c => {
+                const b = Buffer.isBuffer(c) ? c : Buffer.from(c);
+                if ((size += b.length) > APBN_MAX_BYTES) { req.destroy(); return settle(reject, new Error('APBN: response too large')); }
+                parts.push(b);
+            });
+            res.on('error', e => settle(reject, e));
+            res.on('aborted', () => settle(reject, new Error('APBN: connection dropped')));
+            res.on('end', () => {
+                const raw = Buffer.concat(parts);
+                const zipped = raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b;
+                if (!zipped) return settle(resolve, { status: 200, body: raw.toString('utf8') });
+                zlib.gunzip(raw, { maxOutputLength: APBN_MAX_BYTES }, (e, out) => e ? settle(reject, e) : settle(resolve, { status: 200, body: out.toString('utf8') }));
+            });
+        });
+        deadline = setTimeout(() => { req.destroy(); settle(reject, new Error('Request timed out')); }, timeoutMs);
+        req.on('error', e => settle(reject, e));
+    });
+}
+
+function decodeEntities(s) {
+    const named = { quot: '"', amp: '&', lt: '<', gt: '>', apos: "'" };
+    return s.replace(/&(?:#(\d+)|#x([0-9a-f]+)|(quot|amp|lt|gt|apos));/gi, (m, d, h, n) =>
+        n ? named[n.toLowerCase()] : String.fromCodePoint(d ? parseInt(d, 10) : parseInt(h, 16)));
+}
+
+// The schedule page (or the bare JSON behind it) -> the few fields we use
+function parseApbnPage(body) {
+    const text = String(body || '').trim();
+    let json = text;
+    if (text[0] !== '{') {
+        const m = /\sdata-page="([^"]*)"/.exec(text);
+        if (!m) throw new Error('APBN: no schedule data in the page');
+        json = decodeEntities(m[1]);
+    }
+    const games = JSON.parse(json)?.props?.games;
+    if (!Array.isArray(games)) throw new Error('APBN: no games list in the page');
+    const out = [];
+    for (const g of games) {
+        const id = Number(g?.id);
+        // Every game is played in Nicaragua (UTC-6 all year). The feed's own "utc" was wrong on a playoff
+        // placeholder (its zone was never set), so read the local start time and use "utc" only without one.
+        const local = /^(\d{4}-\d\d-\d\d)[ T](\d\d:\d\d)/.exec(String(g?.start || ''));
+        const startMs = Date.parse(local ? local[1] + 'T' + local[2] + ':00-06:00' : g?.utc);
+        if (!Number.isInteger(id) || id <= 0 || isNaN(startMs)) continue;
+        const side = s => ({ code: String(g[s + 'ioc'] || g[s + '_team']?.teamcode || '').trim().toUpperCase(), label: String(g[s + 'label'] || '').trim(), wbscId: Number(g[s + 'id']) || 0, runs: Number(g[s + 'runs']) });
+        const status = g.gamestatus === null || g.gamestatus === undefined || g.gamestatus === '' ? NaN : Number(g.gamestatus);
+        out.push({ id, startMs, date: local ? local[1] : new Date(startMs - 6 * 3600e3).toISOString().slice(0, 10),
+                   status, text: String(g.gamestatustext || '').trim().toUpperCase(), outs: Number(g.outs) || 0,
+                   home: side('home'), away: side('away'), video: typeof g.gamevideo === 'string' ? g.gamevideo.trim() : '' });
+    }
+    if (games.length && !out.length) throw new Error('APBN: no readable games in the page');
+    return out.sort((a, b) => a.startMs - b.startMs || a.id - b.id);
+}
+
+// The site's home page links to the current season's schedule. Any trouble: keep the address we have.
+async function findApbnSlug() {
+    if (apbnSlugAt && Date.now() - apbnSlugAt < APBN_SLUG_MS) return;
+    apbnSlugAt = Date.now();
+    try {
+        const { status, body } = await apbnGet(APBN_SITE, APBN_LIVE_TIMEOUT_MS);
+        const count = new Map();
+        for (const m of body.replace(/\\\//g, '/').matchAll(/\/es\/events\/([a-z0-9-]+)\/schedule-and-results/g)) count.set(m[1], (count.get(m[1]) || 0) + 1);
+        const best = [...count].sort((a, b) => b[1] - a[1])[0];
+        if (!best) { apbnSlugAt -= APBN_SLUG_MS - 30 * 60_000; log('APBN: no season link on the home page (HTTP ' + status + '), keeping', apbnSlug); return; }
+        if (best[0] !== apbnSlug) { log('APBN: season address is now', best[0]); apbnSlug = best[0]; }
+    } catch (e) {
+        apbnSlugAt -= APBN_SLUG_MS - 30 * 60_000;   // try again in half an hour
+        log('APBN: season lookup failed:', e.message);
+    }
+}
+
+async function fetchApbnPage() {
+    if (apbnPageFail && Date.now() - apbnPageFail.at < APBN_PAGE_MS) throw apbnPageFail.err;
+    try {
+        await findApbnSlug();
+        const { status, body } = await apbnGet(apbnScheduleUrl(), FETCH_DEADLINE_MS);
+        if (status !== 200) {
+            if (status === 404) apbnSlugAt = 0;   // season page gone: look the address up again
+            throw new Error('APBN schedule: HTTP ' + status);
+        }
+        apbnGames = parseApbnPage(body);
+        apbnPageFail = null;
+        return apbnGames;
+    } catch (e) { apbnPageFail = { at: Date.now(), err: e }; throw e; }
+}
+
+const apbnIsDone = g => g.status === APBN_STATUS.UNOFFICIAL || g.status === APBN_STATUS.OFFICIAL || g.status === APBN_STATUS.FORFEIT;
+// Worth asking the live feed about: on now, or scheduled and at its start time
+function apbnIsDue(g, now) {
+    if (g.status === APBN_STATUS.LIVE) return now - g.startMs < APBN_LIVE_MAX_MS;
+    return g.status === APBN_STATUS.PREVIEW && now > g.startMs - APBN_DUE_BEFORE_MS && now < g.startMs + APBN_DUE_AFTER_MS;
+}
+function apbnPageTtl() {
+    const now = Date.now();
+    return apbnGames.some(g => apbnIsDue(g, now) || apbnIsDue(g, now + APBN_IDLE_MS)) ? APBN_PAGE_MS : APBN_IDLE_MS;
+}
+
+// A snapshot of one game: { final, inn, top, outs, away, home }
+function apbnPageSnap(g) {
+    const m = /^([TB])\s*(\d+)$/.exec(g.text);
+    if (g.status === APBN_STATUS.LIVE && !m) apbnLogOnce('unknown inning text "' + g.text + '"');
+    if (!Number.isFinite(g.away.runs) || !Number.isFinite(g.home.runs)) return null;
+    if (apbnIsDone(g)) return { final: true, inn: 0, top: false, outs: 0, away: g.away.runs, home: g.home.runs };
+    return m ? { final: false, inn: +m[2], top: m[1] === 'T', outs: g.outs, away: g.away.runs, home: g.home.runs } : null;
+}
+function parseApbnPlay(j, g) {
+    const line = j?.linescore, s = j?.situation, cur = String(s?.currentinning || '').trim().toUpperCase();
+    const runs = t => t && t.R !== null && t.R !== undefined && t.R !== '' ? Number(t.R) : NaN;
+    const away = runs(line?.awaytotals), home = runs(line?.hometotals);
+    if (!Number.isFinite(away) || !Number.isFinite(home)) throw new Error('no score in the play');
+    if (String(j.gameid) !== String(g.id)) throw new Error('play is for another game');
+    if (Number(j.gameover) > 0 || cur === 'FINAL') return { final: true, inn: 0, top: false, outs: 0, away, home };
+    const m = /^(TOP|BOT)\s*(\d+)$/.exec(cur);
+    if (!m) { apbnLogOnce('unknown live inning "' + cur + '"'); throw new Error('no inning in the play'); }
+    return { final: false, inn: +m[2], top: m[1] === 'TOP', outs: Number(s.outs) || 0, away, home };
+}
+
+// The live feed for one game: a snapshot, or null (not started, or no answer). Never rejects.
+function fetchApbnLive(g) {
+    const now = Date.now(), hit = apbnLive.get(g.id);
+    if (hit && now - hit.at < APBN_LIVE_MS) return hit.promise;
+    const cur = { at: now, play: hit ? hit.play : 0, snap: hit ? hit.snap : null, backAt: hit ? hit.backAt : 0 };
+    const get = async n => {
+        const r = await apbnGet(APBN_LIVE_FEED + g.id + '/play' + n + '.json', APBN_LIVE_TIMEOUT_MS);
+        return r.status === 200 ? parseApbnPlay(JSON.parse(r.body), g) : null;
+    };
+    cur.promise = (async () => {
+        const r = await apbnGet(APBN_LIVE_FEED + g.id + '/latest.json', APBN_LIVE_TIMEOUT_MS);
+        if (r.status === 404 || r.status === 403) return null;   // no plays yet
+        const n = r.status === 200 ? parseInt(JSON.parse(r.body), 10) : NaN;
+        if (!(n > 0)) throw new Error('latest play: HTTP ' + r.status);
+        // The number sometimes steps back for a minute (101, 99, 103 seen on 2026-12-24), which would take a
+        // run off the key and then flash it again. Hold the newest play unless the step back lasts: the scorer
+        // can also undo plays for real. Plays can be rewritten in place, so the same number is read again.
+        if (n < cur.play && cur.snap) {
+            if (!cur.backAt) cur.backAt = now;
+            if (now - cur.backAt < APBN_BACKTRACK_MS) return cur.snap;
+        }
+        // The number can run ahead of the file, so fall back one play (and ask again next time)
+        let snap = await get(n), at = n;
+        if (!snap && n > 1) { snap = await get(n - 1); at = n - 1; }
+        if (!snap) throw new Error('play ' + n + ' is not there');
+        if (!(at < cur.play && n >= cur.play && cur.snap)) { cur.play = at; cur.snap = snap; }   // n - 1 can be older than what we have
+        cur.backAt = 0;
+        return cur.snap;
+    })().catch(e => { logQuiet('apbn-live:' + g.id, 'APBN live feed, game ' + g.id + ':', e.message); return null; });
+    apbnLive.set(g.id, cur);
+    return cur.promise;
+}
+
+const apbnHalf = s => s.final ? 1000 : s.inn * 2 + (s.top ? 0 : 1);
+// Is snapshot a at least as far into the game as b?
+function apbnNotBehind(a, b) {
+    const x = [apbnHalf(a), a.away + a.home, a.outs], y = [apbnHalf(b), b.away + b.home, b.outs];
+    for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i];
+    return true;
+}
+// Which score to show. The page can lag the live feed by a minute or more, so it never replaces
+// a newer live score (which would also flash the same run twice). It wins once it says the game is
+// over, when it's a half inning or more ahead (the live feed is stuck), or when there's nothing newer.
+function pickApbnSnap(g, page, live) {
+    const now = Date.now(), seen = apbnSeen.get(g.id);
+    let snap;
+    if (page && page.final) snap = page;
+    else if (live) snap = page && apbnHalf(page) > apbnHalf(live) ? page : live;
+    else if (seen && now - seen.at < STALE_MAX_MS && (!page || apbnNotBehind(seen.snap, page))) return seen.snap;
+    else snap = page;
+    if (snap) apbnSeen.set(g.id, { at: now, snap });
+    return snap;
+}
+
+function apbnTeam(s) {
+    const league = { id: APBN_LEAGUE_ID, name: 'Nicaragua (APBN)' }, t = APBN_TEAMS[s.code];
+    if (t) return { id: t.id, name: t.name, teamName: t.short, abbreviation: s.code, parentOrgId: t.id, league };
+    // A playoff spot not decided yet ("2do Lugar", no code), or a club that's new to the league
+    if (s.code) apbnLogOnce('unknown team ' + s.code + ' ' + s.label);
+    return { id: 910000 + Math.abs(s.wbscId), name: s.label || 'TBD', teamName: s.code ? (s.label || s.code) : 'TBD', abbreviation: s.code || 'TBD', league };
+}
+
+// One game in the Stats API's schedule shape
+function apbnToStatsGame(g, live) {
+    const S = APBN_STATUS, now = Date.now();
+    let state = 'Preview', detail = 'Scheduled', snap = null;
+    if      (g.status === S.CANCELED)  { state = 'Final';   detail = 'Cancelled'; }
+    else if (g.status === S.POSTPONED) { state = 'Final';   detail = 'Postponed'; }
+    else if (g.status === S.SUSPENDED) { state = 'Live';    detail = 'Suspended'; }
+    else if (apbnIsDone(g) || apbnIsDue(g, now)) {
+        snap = pickApbnSnap(g, apbnPageSnap(g), live);
+        if (snap) { state = snap.final ? 'Final' : 'Live'; detail = snap.final ? 'Final' : 'In Progress'; }
+    }
+    // Anything else (an unknown status, or "live" long after the start) stays on its start time: no score, no final
+    else if (g.status !== S.PREVIEW) apbnLogOnce('game ' + g.id + ' has status ' + g.status + ' "' + g.text + '", showing its start time');
+    return {
+        gamePk: APBN_PK_BASE + g.id, gameNumber: 1, doubleHeader: 'N', gameType: 'R', gameDate: new Date(g.startMs).toISOString(),
+        status: { abstractGameState: state, detailedState: detail },
+        teams: { away: { team: apbnTeam(g.away) }, home: { team: apbnTeam(g.home) } },
+        linescore: snap ? { currentInning: snap.inn, inningHalf: snap.top ? 'Top' : 'Bottom', outs: snap.outs, teams: { away: { runs: snap.away }, home: { runs: snap.home } } } : undefined,
+    };
+}
+const APBN_PK_BASE = 900_000_000;   // keeps a WBSC game id from ever equaling an MLB gamePk
+
+// The season as Stats API "dates", with live scores filled in; teamId = just that club's games
+async function apbnDays(teamId) {
+    const games = (await cachedJson(apbnUrl('apbn'), apbnPageTtl(), fetchApbnPage))
+        .filter(g => !teamId || [g.home, g.away].some(s => APBN_TEAMS[s.code]?.id === Number(teamId)));
+    const now  = Date.now();
+    const live = await Promise.all(games.map(g => apbnIsDue(g, now) ? fetchApbnLive(g) : null));
+    const days = new Map();
+    games.forEach((g, i) => {
+        if (!days.has(g.date)) days.set(g.date, []);
+        const day = days.get(g.date), row = apbnToStatsGame(g, live[i]);
+        const pair = x => [x.teams.away.team.id, x.teams.home.team.id].sort().join();
+        const first = apbnTeam(g.home).abbreviation !== 'TBD' && day.find(x => pair(x) === pair(row));
+        if (first) { first.doubleHeader = row.doubleHeader = 'S'; row.gameNumber = 2; }
+        day.push(row);
+    });
+    return { dates: [...days].map(([date, list]) => ({ date, games: list })) };
+}
+// The next date with games after `today`, up to `days` ahead
+function apbnNextDay(data, today, days) {
+    const last = addDays(today, days);
+    return data.dates.find(d => d.date > today && d.date <= last) || null;
+}
+
+async function fetchTodayApbnGame(teamId) {
+    const today = scheduleDate();
+    const data  = await apbnDays(teamId);
+    const game  = parseSchedule(pickSlate(data, today));
+    if (game) return game;
+    const next = apbnNextDay({ dates: data.dates.filter(d => d.games.some(g => g.status.abstractGameState === 'Preview')) }, today, 15);
+    if (!next) return null;
+    const up = parseSchedule({ dates: [{ date: next.date, games: next.games.filter(g => g.status.abstractGameState === 'Preview').slice(0, 1) }] });
+    if (up) { up.state = 'nextgame'; up.gameLabel = null; }
+    return up;
+}
+
+// Presses: the game's page on the league's site (box score, in Spanish), or its YouTube stream once it starts
+function apbnVideoUrl(raw) {
+    try {
+        const u = new URL(raw);
+        return u.protocol === 'https:' && ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'youtu.be'].includes(u.hostname) ? u.href : '';
+    } catch (e) { return ''; }
+}
+function buildApbnGameUrl(game, linkType, customUrl) {
+    const id = game.gamePk - APBN_PK_BASE;
+    const page = apbnScheduleUrl() + '/box-score/' + id;
+    const started = game.state === 'live' || game.state === 'delay-live' || game.state === 'final' || game.state === 'warmup';
+    if (!started) return page;
+    if (linkType === 'custom') return customUrl || page;
+    if (linkType === 'tv') return apbnVideoUrl(apbnGames.find(g => g.id === id)?.video) || page;
+    return page;
+}
+
+// Dispatch on the key's team: MLB club, Nicaraguan club, or minor/winter/etc. team
 async function fetchTodayGame(cfg) {
     if (isMlbTeamId(cfg.teamId)) return fetchTodayMlbGame(cfg.teamId);
+    if (isApbnTeamId(cfg.teamId)) return fetchTodayApbnGame(cfg.teamId);
     return fetchTodayMinorGame(cfg.teamId);
 }
 
@@ -1986,6 +2311,7 @@ function leagueScoresUrl(level, leagueId) {
     if (!leagueId && /^L\d+$/.test(String(level))) leagueId = Number(String(level).slice(1));   // 'L133' → 133
     if (String(level) === '1' || (!leagueId && !level)) return 'https://www.mlb.com/scores';
     if (leagueId === AFL_LEAGUE_ID) return AFL_SCHEDULE_URL;
+    if (leagueId === APBN_LEAGUE_ID) return apbnScheduleUrl();
     if (LEAGUE_SITE_PAGE[leagueId]) return LEAGUE_SITE_PAGE[leagueId];
     if (MILB_LEAGUE_PAGE[leagueId]) return 'https://www.mlb.com/milb/scores/' + MILB_LEAGUE_PAGE[leagueId];
     if (MILB_LEVEL_PAGE[String(level)]) return 'https://www.mlb.com/milb/scores/' + MILB_LEVEL_PAGE[String(level)];
@@ -2117,7 +2443,7 @@ const boardDayKey = st => st.level === '1' ? 'mlb' : 'L' + st.leagueId;
 // Top line of a board key whose league could not be loaded (and has nothing cached): the same
 // "<abbr> / Err" look the team keys use, so the key says which league failed.
 const BOARD_ERR_LABELS = { '1': 'MLB', '11': 'AAA', '12': 'AA', '13': 'A+', '14': 'A', '16': 'ROK',
-    L119: 'AFL', L595: 'ABL', L131: 'LIDOM', L132: 'LMP', L133: 'LBPRC', L135: 'LVBP', L162: 'CS',
+    L119: 'AFL', L595: 'ABL', L131: 'LIDOM', L132: 'LMP', L133: 'LBPRC', L135: 'LVBP', L162: 'CS', L900000: 'APBN',
     L5536: 'DL', L565: 'CCBL', L120: 'APP' };
 const boardErrLines = st => BOARD_ERR_LABELS[String(st.level)] ? [BOARD_ERR_LABELS[String(st.level)], 'Err'] : ['Err'];
 
@@ -2145,11 +2471,13 @@ async function fetchBoardDayNow(st, key) {
     // MLB uses the very same URL the team keys use (date= first, then hydrate), so one cached request feeds all.
     const url = range => mlb ? SCHEDULE_URL + '?sportId=1' + range + '&hydrate=linescore'
                              : SCHEDULE_URL + '?sportId=' + SPORT_IDS + '&leagueId=' + st.leagueId + '&hydrate=linescore,team' + range;
-    let data = mlb ? await cachedJson(url('&date=' + today))
+    const apbn = st.leagueId === APBN_LEAGUE_ID ? await apbnDays() : null;   // Nicaragua: the whole season, already in this shape
+    let data = apbn ? pickSlate(apbn, today) : mlb ? await cachedJson(url('&date=' + today))
                    : pickSlate(await cachedJson(url('&startDate=' + addDays(today, -1) + '&endDate=' + addDays(today, 1))), today);
     let futureDay = false;
     if (!(data?.dates || []).some(d => (d.games || []).length)) {
-        data = await cachedJson(url('&startDate=' + addDays(today, 1) + '&endDate=' + addDays(today, 14)));
+        data = apbn ? { dates: [apbnNextDay(apbn, today, 14)].filter(Boolean) }
+                    : await cachedJson(url('&startDate=' + addDays(today, 1) + '&endDate=' + addDays(today, 14)));
         const first = (data?.dates || []).find(d => (d.games || []).length);
         data = { dates: first ? [first] : [] };
         futureDay = true;
