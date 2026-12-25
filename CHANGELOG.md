@@ -7,6 +7,7 @@ Full version history for Live MLB Scores, newest first. The [README](README.md) 
 - Nicaragua key presses: a press opens the game's box score on the league's site (in Spanish), or its YouTube stream once the game starts, if the league has posted one. Custom Link works too
 - MLB's data doesn't include this league, so its scores come from the league's own site and the WBSC's live game feed (unofficial). If that source has trouble, only the Nicaragua keys are affected
 - Team search ignores accents: "boer" finds Bóer and "leon" finds León
+- New plugin icon
 
 **v2.0.2.0**
 - Australian Baseball League team logos: when an ABL team scores, its key blinks the club's logo three times and holds it for two seconds, then shows the runs card. Works on team keys and Scoreboard keys for the Adelaide Giants, Brisbane Bandits, Perth Heat and Sydney Blue Sox. Logos are used with the league's permission
