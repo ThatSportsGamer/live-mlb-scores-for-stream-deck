@@ -75,7 +75,7 @@ When the last out is made, the winner gets fireworks. Here's a replay of the las
 | Minor leagues | Triple-A (International, Pacific Coast), Double-A (Eastern, Southern, Texas), High-A (Midwest, Northwest, South Atlantic), Single-A (California, Carolina, Florida State) | April–September, plus the postseason |
 | Rookie | Arizona Complex League (ACL), Florida Complex League (FCL), Dominican Summer League (DSL) | June–August |
 | Summer college and draft | MLB Draft League, Cape Cod League, Appalachian League | June–August |
-| Fall and winter | Arizona Fall League (AFL), Australian Baseball League (ABL), Dominican winter league (LIDOM), Mexican Pacific League (LMP), Nicaraguan Winter League (APBN), Puerto Rican winter league (LBPRC), Venezuelan winter league (LVBP), Caribbean Series | October–early February (the Caribbean Series is in early February) |
+| Fall and winter | Arizona Fall League (AFL), Australian Baseball League (ABL), Dominican winter league (LIDOM), Mexican Pacific League (LMP), Nicaraguan winter league (APBN), Puerto Rican winter league (LBPRC), Venezuelan winter league (LVBP), Caribbean Series | October–early February (the Caribbean Series is in early February) |
 
 Season dates shift a little from year to year.
 
@@ -88,7 +88,7 @@ Season dates shift a little from year to year.
 | Arizona Fall League | The game's video page when there is one, otherwise the AFL live-streams page; or Gameday |
 | LIDOM and LMP | The game's MLB.TV page while it's live, or Gameday |
 | ABL | The game's MLB.TV page or its Baseball+ page (the league's own stream; some games free, the rest on an ABL or team pass) while it's live, or Gameday |
-| Nicaraguan Winter League (APBN) | The game's box score on the league's site (free, in Spanish), or its YouTube stream (free) when the league has posted one. A stream may not play in every country |
+| Nicaraguan winter league (APBN) | The game's box score on the league's site (free, in Spanish), or its YouTube stream (free) when the league has posted one. A stream may not play in every country |
 | Everything else (LVBP, Puerto Rico, Caribbean Series, Rookie, Draft League, Cape Cod, Appalachian) | Gameday. These leagues don't have a stream link, so the stream option is greyed out in the settings panel, with a note saying why |
 
 Every league also has a **Custom Link** option, so a press can open any page you like, such as your regional sports network.
@@ -124,7 +124,7 @@ A few handy options:
 ## Recent Updates
 
 **v2.1.0.0**
-- New league: the Nicaraguan Winter League (APBN), on team keys and Scoreboard keys. Follow the Dantos, Gigantes, Indios del Bóer, Leones, Tigres, or Tren del Norte with live scores, run flashes in the club's color, fireworks, and the next game on off days
+- New league: the Nicaraguan winter league (APBN), on team keys and Scoreboard keys. Follow the Dantos, Gigantes, Indios del Bóer, Leones, Tigres, or Tren del Norte with live scores, run flashes in the club's color, fireworks, and the next game on off days
 - Nicaragua key presses: a press opens the game's box score on the league's site (in Spanish), or its YouTube stream once the game starts, if the league has posted one. Custom Link works too
 - MLB's data doesn't include this league, so its scores come from the league's own site and the WBSC's live game feed (unofficial). If that source has trouble, only the Nicaragua keys are affected
 - Team search ignores accents: "boer" finds Bóer and "leon" finds León
@@ -188,7 +188,7 @@ You can keep the old plugins installed while you switch. They won't get in 2.0's
 3. Choose what a press opens: Gameday (the league's box score page for Nicaragua), a stream where one's available, or a Custom Link.
 4. If you like, pick a background color.
 
-<p align="center"><img src="assets/panel-team-winter.png" alt="The team settings panel, set to a Puerto Rican Winter League team" width="340"></p>
+<p align="center"><img src="assets/panel-team-winter.png" alt="The team settings panel, set to a Puerto Rican winter league team" width="340"></p>
 
 Your key loads its game within a few seconds and updates every 30 seconds after that.
 
@@ -245,7 +245,7 @@ Every so often a league's data takes a break. When that happens, your keys keep 
 
 The plugin checks [MLB's free public Stats API](https://statsapi.mlb.com) about every 30 seconds. There's no API key or account involved, and it only uses Node.js's built-in modules. The day rolls over at 5:00 AM Eastern (2:00 AM Pacific), so late games and their finals stay on your keys overnight wherever you are. Australian Baseball League keys use Sydney time instead (5:00 AM there, about 1:00 PM Eastern), since the ABL dates its games by the Australian date. Stream links for the leagues that have them are looked up when you press the key.
 
-The Nicaraguan Winter League (APBN) is the one league MLB's data doesn't include. Its schedule and scores come from [the league's website](https://www.laprofesionalapbn.com.ni/es) and the World Baseball Softball Confederation's (WBSC) live game feed. Neither is an official, supported data service, so either could change or stop working without notice. All your Nicaragua keys share the same requests, live games are checked about every 30 seconds, and a problem there never affects the other leagues. The `PPD`, `CANC`, and `SUSP` labels aren't confirmed for this league yet, so a postponed game may keep showing its start time.
+The Nicaraguan winter league (APBN) is the one league MLB's data doesn't include. Its schedule and scores come from [the league's website](https://www.laprofesionalapbn.com.ni/es) and the World Baseball Softball Confederation's (WBSC) live game feed. Neither is an official, supported data service, so either could change or stop working without notice. All your Nicaragua keys share the same requests, live games are checked about every 30 seconds, and a problem there never affects the other leagues. The `PPD`, `CANC`, and `SUSP` labels aren't confirmed for this league yet, so a postponed game may keep showing its start time.
 
 ---
 
