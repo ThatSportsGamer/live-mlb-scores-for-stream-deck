@@ -128,6 +128,7 @@ A few handy options:
 - Nicaragua key presses: a press opens the game's box score on the league's site (in Spanish), or its YouTube stream once the game starts, if the league has posted one. Custom Link works too
 - MLB's data doesn't include this league, so its scores come from the league's own site and the WBSC's live game feed (unofficial). If that source has trouble, only the Nicaragua keys are affected
 - Team search ignores accents: "boer" finds Bóer and "leon" finds León
+- If a league's data stops responding, keys with no game on now keep your schedule, next game, or final score with the small amber dot for up to a day, instead of switching to `Err` after 10 minutes. A live game still shows `Err` after 10 minutes, so you never see an old score as current. Keys also recover faster after a brief connection drop
 - New plugin icon
 
 **v2.0.2.0**
@@ -237,7 +238,13 @@ Offseason
 
 ## If Scores Stop Updating
 
-Every so often a league's data takes a break. When that happens, your keys keep showing the last scores with a small amber dot. If there's still nothing after 10 minutes, they show `Err` (a Scoreboard shows `<league> / Err`). Once the data comes back, the keys fix themselves. No need to do anything.
+Every so often a league's data takes a break. When that happens, your keys keep showing what they last knew, with a small amber dot. What happens next depends on the game:
+
+- **No game on:** a final, an upcoming start time, your team's next game, or "Offseason" stays up with the dot for as long as a day.
+- **Game on, or past its start time:** the last score stays for 10 minutes, then the key shows `Err` (a Scoreboard key shows `<league> / Err`), so an old score never passes for a current one. The other games on a Scoreboard stay put.
+- **Nothing saved to show:** the key shows `Err`. That's the case if the data was already down when Stream Deck started, and sometimes when a new day begins during an outage.
+
+Once the data comes back, the keys fix themselves. No need to do anything.
 
 ---
 

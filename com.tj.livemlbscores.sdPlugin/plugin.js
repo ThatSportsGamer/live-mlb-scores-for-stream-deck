@@ -260,6 +260,7 @@ function handleEvent(ev) {
         case 'willDisappear':
             instances.delete(context);
             keyDeps.delete(context);
+            keyTried.delete(context);
             prevScores.delete(context);
             prevState.delete(context);
             lastRender.delete(context);
@@ -419,8 +420,10 @@ async function refreshKey(context) {
     refreshing.add(context);
     logQuiet('ref:' + context, 'Refreshing', cfg.teamAbbr || cfg.teamId);
     try {
-        const deps = new Set();
+        const deps = new Set(), before = currentGame.get(context);
+        keyTried.set(context, deps);
         const game = await depScope.run(deps, () => fetchTodayGame(cfg));
+        if (game && game.outdated) throw new Error('the saved game is out of date');
         keyDeps.set(context, deps);
         // The key may have left the screen while the request was in flight;
         // presenting now would re-create its per-key memory for nothing.
@@ -441,7 +444,7 @@ async function refreshKey(context) {
         // Detect live → final transition and play fireworks
         const prevGameState = prevState.get(context);
         prevState.set(context, game ? game.state : null);
-        if (prevGameState === 'live' && game && game.state === 'final') {
+        if (prevGameState === 'live' && game && game.state === 'final' && !game.saved && !(before && before.gamePk !== game.gamePk)) {
             const winnerIsHome = game.homeRuns >= game.awayRuns;
             const winnerName   = winnerIsHome ? game.homeName : game.awayName;
             const winnerOrgId  = winnerIsHome ? game.homeParentOrgId : game.awayParentOrgId;
@@ -504,6 +507,7 @@ async function refreshKey(context) {
         setKey(context, lines, spacing, resolveBgColor(cfg));
     } catch (err) {
         log('Fetch error:', err.message);
+        keyDeps.delete(context);   // Err has no dot
         setKey(context, [cfg.teamAbbr || 'MLB', 'Err'], undefined, resolveBgColor(cfg));
     } finally {
         refreshing.delete(context);
@@ -1057,19 +1061,25 @@ function addDays(ymd, n) {
 // If the feed stops answering, the last good response for that same URL keeps
 // driving the keys for up to STALE_MAX_MS instead of dropping every key to
 // "Err", and a small amber dot marks them as not live (isStale(), drawn by
-// setKey). Failures with nothing usable cached still reject, as before.
+// setKey). After that, the parts of it that can't have gone out of date (finals,
+// games that haven't reached their start time, "no game") stay usable for up to
+// SAVED_MAX_MS: see savedSchedule(). Failures with nothing usable still reject.
 //
 // The dot is per key: each key remembers which URLs its last refresh read
 // (keyDeps), and draws the dot only if one of those is in jsonFails. A slow
 // league or a failing team URL marks only the keys that depend on it.
 const FETCH_TTL_MS = 20_000;
 const STALE_MAX_MS = 10 * 60_000;
-const jsonCache = new Map(); // url -> { at, promise }
+const SAVED_MAX_MS = 24 * 3600_000;
+const RETRY_MS     = 15_000;     // a failed answer is reused this long, and a network failure is retried after it
+const RETRY_MAX    = 2;          // quick retries per outage; after that the regular 30 s poll is enough
+const jsonCache = new Map(); // url -> { at, promise, failed }   failed = old data standing in for a failed request
 const jsonGood  = new Map(); // url -> { at, data }   last good response
 const jsonFails = new Map(); // url -> time it started failing (served stale since)
 
 const depScope = new AsyncLocalStorage();   // the Set a refresh is collecting URLs into
 const keyDeps  = new Map();                 // context -> Set of URLs the key's last refresh read
+const keyTried = new Map();                 // team key -> the same, but kept when the refresh failed (for retryFailed)
 
 function isStale(context) {
     const now = Date.now();
@@ -1086,27 +1096,106 @@ function cachedJson(url, ttlMs = FETCH_TTL_MS, fetcher = httpsGetJson) {
     if (scope) scope.add(url);
     const now = Date.now();
     const hit = jsonCache.get(url);
-    if (hit && now - hit.at < ttlMs) return hit.promise;
+    if (hit && now - hit.at < (hit.failed ? Math.min(ttlMs, RETRY_MS) : ttlMs)) return hit.promise;
 
     // keep the maps bounded: dated URLs pile up over a long session
     for (const [u, v] of jsonCache) if (now - v.at > STALE_MAX_MS) jsonCache.delete(u);
-    for (const [u, v] of jsonGood)  if (now - v.at > STALE_MAX_MS) jsonGood.delete(u);
+    for (const [u, v] of jsonGood)  if (now - v.at > SAVED_MAX_MS) jsonGood.delete(u);
 
     const promise = fetcher(url).then(data => {
         jsonGood.set(url, { at: Date.now(), data });
+        netFails.delete(url);
         if (jsonFails.delete(url)) log('Feed answering again — data live');
         return data;
     }, err => {
-        const good = jsonGood.get(url);
+        noteFailure(url, err);
+        const good = jsonGood.get(url), entry = jsonCache.get(url);
+        const standIn = () => { if (entry && entry.promise === promise) { entry.at = Date.now(); entry.failed = true; } };
         if (good && Date.now() - good.at < STALE_MAX_MS) {
             if (!jsonFails.has(url)) { jsonFails.set(url, Date.now()); log('Feed failed — showing cached data:', err.message); }
+            standIn();
             return good.data;
         }
-        if (jsonCache.get(url) && jsonCache.get(url).promise === promise) jsonCache.delete(url); // retry on the next poll
+        const saved = savedSchedule(url);
+        if (saved) {
+            logQuiet('saved:' + url, 'Feed failed — using the saved schedule:', err.message);
+            standIn();
+            return saved;
+        }
+        if (entry && entry.promise === promise) jsonCache.delete(url); // retry on the next poll
         throw err;
     });
     jsonCache.set(url, { at: now, promise });
     return promise;
+}
+
+// ── Saved schedules (feed down for more than STALE_MAX_MS) ──
+// Can a saved game still be shown? Only if time can't have changed it: it's over (or called off), or its
+// start time is still ahead. Anything live, delayed, warming up, suspended or past its start time can't.
+function savedGameOk(g, date) {
+    const det = g?.status?.detailedState || '', abs = g?.status?.abstractGameState;
+    if (det.startsWith('Suspended')) return false;
+    if (det.startsWith('Cancel') || det.startsWith('Postponed') || abs === 'Final') return true;
+    if (/delay|warmup/i.test(det) || (abs !== 'Preview' && det !== 'Pre-Game')) return false;
+    // No start time yet: the listed one is a placeholder, so only trust it before the game's date
+    if (g.status.startTimeTBD) return date > leagueScheduleDate(g?.teams?.home?.team?.league?.id);
+    return Date.now() < Date.parse(g.gameDate);
+}
+
+// The last good schedule for this URL, up to SAVED_MAX_MS old, with every game marked saved, and outdated if it
+// fails savedGameOk (its key then shows Err). After a day rollover the URL's dates are new, so the days are
+// collected from saved answers to the same question for other dates. null = nothing to go on.
+function savedSchedule(url, failedUrl = url) {
+    if (!url.startsWith(SCHEDULE_URL + '?')) return null;
+    const now = Date.now(), usable = v => v && now - v.at < SAVED_MAX_MS;
+    const ask = u => {
+        const q = new URL(u).searchParams;
+        return { of: ['sportId', 'leagueId', 'teamId', 'gameType'].map(k => q.get(k)).join('|'), from: q.get('date') || q.get('startDate'), to: q.get('date') || q.get('endDate') };
+    };
+    let dates;
+    if (usable(jsonGood.get(url))) dates = jsonGood.get(url).data?.dates || [];
+    else {
+        const want = ask(url);
+        const have = [...jsonGood].filter(([u, v]) => u.startsWith(SCHEDULE_URL + '?') && usable(v)).map(([u, v]) => ({ ...ask(u), at: v.at, data: v.data }))
+            .filter(h => h.of === want.of).sort((a, b) => b.at - a.at);
+        dates = [];
+        for (let d = want.from; d <= want.to; d = addDays(d, 1)) {
+            const h = have.find(x => x.from <= d && d <= x.to);
+            if (h) dates.push(...(h.data?.dates || []).filter(x => x.date === d));
+            else if (d === want.from || d < want.to) return null;   // a range may miss its last day: it moved one day on
+        }
+    }
+    jsonFails.set(failedUrl, now);   // draws the dot
+    return { dates: dates.map(d => ({ ...d, games: (d.games || []).map(g => ({ ...g, saved: true, outdated: !savedGameOk(g, d.date) })) })) };
+}
+
+// ── Quick retry after a network failure ──
+// DNS, connection and timeout failures are often a blip (a PC waking up, say), so the keys that needed the URL are
+// refreshed after RETRY_MS instead of waiting for the next poll. Only RETRY_MAX times in a row.
+const netFails = new Map();   // url -> { at, n, retry }
+let   retryTimer = null;
+
+function noteFailure(url, err) {
+    if (!err.network) return;
+    const now = Date.now(), last = netFails.get(url);
+    if (last && now - last.at < RETRY_MS) return;   // the same failure, seen by another key
+    for (const [u, v] of netFails) if (now - v.at > STALE_MAX_MS) netFails.delete(u);
+    const n = last && now - last.at < 60_000 ? last.n + 1 : 1;
+    netFails.set(url, { at: now, n, retry: n <= RETRY_MAX });
+    armRetry();
+}
+function armRetry() {
+    const due = [...netFails.values()].filter(v => v.retry).map(v => v.at + RETRY_MS);
+    if (!retryTimer && due.length) retryTimer = setTimeout(retryFailed, Math.max(0, Math.min(...due) - Date.now()) + 250);
+}
+function retryFailed() {
+    retryTimer = null;
+    const now = Date.now(), urls = new Set();
+    for (const [u, v] of netFails) if (v.retry && now - v.at >= RETRY_MS) { v.retry = false; urls.add(u); }
+    const needs = deps => !!deps && [...deps].some(u => urls.has(u));
+    for (const ctx of instances.keys()) if (needs(keyTried.get(ctx))) refreshKey(ctx);
+    for (const [key, deps] of boardTried) if (needs(deps)) { boardDayCache.delete(key); refreshBoard(key); }
+    armRetry();
 }
 
 // GET a URL as parsed JSON. The socket timeout only fires when the connection
@@ -1119,20 +1208,22 @@ function httpsGetJson(url) {
     return new Promise((resolve, reject) => {
         let settled = false, deadline = null;
         const settle = (fn, value) => { if (settled) return; settled = true; clearTimeout(deadline); fn(value); };
+        const lost = e => { e.network = true; settle(reject, e); };   // no answer, as opposed to a bad one
 
         const req = https.get(url, { headers: { 'User-Agent': 'StreamDeckMLBScores/1.0' } }, res => {
+            if (res.statusCode >= 400) { res.resume(); return settle(reject, new Error('HTTP ' + res.statusCode)); }   // its JSON is an error message, not an empty schedule
             let body = '';
             res.on('data', chunk => body += chunk);
-            res.on('error', e => settle(reject, e));
+            res.on('error', lost);
             res.on('end', () => {
                 try { settle(resolve, JSON.parse(body)); }
                 catch (e) { settle(reject, e); }
             });
         });
 
-        deadline = setTimeout(() => { req.destroy(); settle(reject, new Error('Request timed out')); }, FETCH_DEADLINE_MS);
-        req.on('error', e => settle(reject, e));
-        req.setTimeout(SOCKET_IDLE_MS, () => { req.destroy(); settle(reject, new Error('Request timed out')); });
+        deadline = setTimeout(() => { req.destroy(); lost(new Error('Request timed out')); }, FETCH_DEADLINE_MS);
+        req.on('error', lost);
+        req.setTimeout(SOCKET_IDLE_MS, () => { req.destroy(); lost(new Error('Request timed out')); });
     });
 }
 
@@ -1141,12 +1232,18 @@ const NEXT_GAME_TTL_MS = 5 * 60_000; // off-day lookups: the schedule rarely cha
 // ── MLB clubs: ONE all-teams schedule request shared by every key (as in Live MLB Scores 1.0.33) ──
 async function fetchTodayMlbGame(teamId) {
     const date = scheduleDate();
-    const data = debugSchedule() || await cachedJson(SCHEDULE_URL + '?sportId=1&date=' + date + '&hydrate=linescore');
+    const url  = SCHEDULE_URL + '?sportId=1&date=' + date + '&hydrate=linescore';
+    let data = debugSchedule();
+    try { data = data || await cachedJson(url); }
+    catch (e) {   // feed down since before the rollover: the team's own look-ahead may cover today
+        data = savedSchedule(SCHEDULE_URL + '?sportId=1&teamId=' + teamId + '&date=' + date, url);
+        if (!data) throw e;
+    }
     const game = parseSchedule(teamSlice(data, teamId), true);
     if (game) return game;
     // No game for this team today — on the All-Star break itself, show the All-Star Game instead
     try { const asg = await fetchAllStarGame(date); if (asg) return asg; } catch (e) { /* fall through to next game */ }
-    try { return await fetchNextMlbGame(teamId, date); } catch (e) { return null; }
+    return fetchNextMlbGame(teamId, date);
 }
 
 // Hardware testing only: a debug-schedule.json dropped into the installed plugin folder
@@ -1191,7 +1288,7 @@ async function fetchNextMlbGame(teamId, afterDate) {
             const startISO = g.gameDate || null;
             const gameDate = d.date ? d.date.replace(/-/g, '/') : '2000/01/01';
             const time = g.status?.startTimeTBD ? 'TBD' : fmtTime(startISO);
-            return { state: 'nextgame', isMLB: true, spring: isSpringGame(g), matchup, time, homeId, awayId, gamePk: g.gamePk, gameDate, startISO };
+            return { state: 'nextgame', saved: g.saved, outdated: g.outdated, isMLB: true, spring: isSpringGame(g), matchup, time, homeId, awayId, gamePk: g.gamePk, gameDate, startISO };
         }
     }
     return null;
@@ -1206,7 +1303,9 @@ function pickSlate(data, today) {
     const byDate = d => dates.find(x => x.date === d);
     // A suspended game keeps abstractGameState "Live" (in its original bucket and in the resume date's) until
     // it resumes, so it must not count, or it would hijack the key for days.
-    const live  = d => !!d && (d.games || []).some(g => g?.status?.abstractGameState === 'Live' && !(g.status.detailedState || '').startsWith('Suspended'));
+    // Nor may a saved game that was live hours ago (feed down since): it's over by now.
+    const live  = d => !!d && (d.games || []).some(g => g?.status?.abstractGameState === 'Live' && !(g.status.detailedState || '').startsWith('Suspended')
+        && !(g.outdated && Date.now() - Date.parse(g.gameDate) > 8 * 3600_000));
     const cur   = byDate(today);
     const use   = live(cur) ? cur
                 : live(byDate(addDays(today, -1))) ? byDate(addDays(today, -1))
@@ -1264,8 +1363,9 @@ const APBN_STATUS = { CANCELED: -3, SUSPENDED: -2, POSTPONED: -1, PREVIEW: 0, LI
 
 let   apbnSlug     = APBN_KNOWN_SLUG;         // the season's address; changes every year
 let   apbnSlugAt   = 0;
-let   apbnGames    = [];                      // last good page, trimmed (for the poll rate and key presses)
-let   apbnPageFail = null;                    // { at, err }: a failed page read also waits its minute
+let   apbnGames    = [];                      // last good page, trimmed (for the poll rate, key presses and outages)
+let   apbnGamesAt  = 0;                       // when that page was read
+let   apbnPageFail = null;                    // { at, err, wait }: a failed page read is reused for `wait` ms
 const apbnLive     = new Map();               // game id -> { at, promise, play, snap, backAt }
 const apbnSeen     = new Map();               // game id -> { at, snap }  newest score shown so far
 const apbnOdd      = new Set();               // unknown values already logged
@@ -1279,6 +1379,7 @@ function apbnGet(url, timeoutMs) {
     return new Promise((resolve, reject) => {
         let settled = false, deadline = null;
         const settle = (fn, v) => { if (settled) return; settled = true; clearTimeout(deadline); fn(v); };
+        const lost = e => { e.network = true; settle(reject, e); };   // no answer, as opposed to a bad one
         const req = https.get(url, { headers: { 'User-Agent': APBN_UA, 'Accept-Encoding': 'gzip' } }, res => {
             if (res.statusCode !== 200) { res.resume(); return settle(resolve, { status: res.statusCode, body: '' }); }
             const parts = []; let size = 0;
@@ -1287,8 +1388,8 @@ function apbnGet(url, timeoutMs) {
                 if ((size += b.length) > APBN_MAX_BYTES) { req.destroy(); return settle(reject, new Error('APBN: response too large')); }
                 parts.push(b);
             });
-            res.on('error', e => settle(reject, e));
-            res.on('aborted', () => settle(reject, new Error('APBN: connection dropped')));
+            res.on('error', lost);
+            res.on('aborted', () => lost(new Error('APBN: connection dropped')));
             res.on('end', () => {
                 const raw = Buffer.concat(parts);
                 const zipped = raw.length > 2 && raw[0] === 0x1f && raw[1] === 0x8b;
@@ -1296,8 +1397,8 @@ function apbnGet(url, timeoutMs) {
                 zlib.gunzip(raw, { maxOutputLength: APBN_MAX_BYTES }, (e, out) => e ? settle(reject, e) : settle(resolve, { status: 200, body: out.toString('utf8') }));
             });
         });
-        deadline = setTimeout(() => { req.destroy(); settle(reject, new Error('Request timed out')); }, timeoutMs);
-        req.on('error', e => settle(reject, e));
+        deadline = setTimeout(() => { req.destroy(); lost(new Error('Request timed out')); }, timeoutMs);
+        req.on('error', lost);
     });
 }
 
@@ -1354,7 +1455,7 @@ async function findApbnSlug() {
 }
 
 async function fetchApbnPage() {
-    if (apbnPageFail && Date.now() - apbnPageFail.at < APBN_PAGE_MS) throw apbnPageFail.err;
+    if (apbnPageFail && Date.now() - apbnPageFail.at < apbnPageFail.wait) throw apbnPageFail.err;
     try {
         await findApbnSlug();
         const { status, body } = await apbnGet(apbnScheduleUrl(), FETCH_DEADLINE_MS);
@@ -1363,9 +1464,13 @@ async function fetchApbnPage() {
             throw new Error('APBN schedule: HTTP ' + status);
         }
         apbnGames = parseApbnPage(body);
+        apbnGamesAt = Date.now();
         apbnPageFail = null;
         return apbnGames;
-    } catch (e) { apbnPageFail = { at: Date.now(), err: e }; throw e; }
+    } catch (e) {   // no answer: try again soon (noteFailure). A bad answer waits its minute.
+        apbnPageFail = { at: Date.now(), err: e, wait: e.network ? RETRY_MS : APBN_PAGE_MS };
+        throw e;
+    }
 }
 
 const apbnIsDone = g => g.status === APBN_STATUS.UNOFFICIAL || g.status === APBN_STATUS.OFFICIAL || g.status === APBN_STATUS.FORFEIT;
@@ -1461,20 +1566,27 @@ function apbnTeam(s) {
     return { id: 910000 + Math.abs(s.wbscId), name: s.label || 'TBD', teamName: s.code ? (s.label || s.code) : 'TBD', abbreviation: s.code || 'TBD', league };
 }
 
-// One game in the Stats API's schedule shape
-function apbnToStatsGame(g, live) {
+// The page has been down for over 10 minutes: is this saved game still safe to show? Yes if it was over
+// (or called off), or hasn't reached its start time. Otherwise its score or start time is out of date.
+const apbnSavedOk = g => apbnIsDone(g) || g.status === APBN_STATUS.CANCELED || g.status === APBN_STATUS.POSTPONED
+    || !!apbnSeen.get(g.id)?.snap.final || (g.status !== APBN_STATUS.LIVE && Date.now() < g.startMs);
+
+// One game in the Stats API's schedule shape. outdated = saved, and no longer safe to show (drawn as Err)
+function apbnToStatsGame(g, live, saved, outdated) {
     const S = APBN_STATUS, now = Date.now();
     let state = 'Preview', detail = 'Scheduled', snap = null;
-    if      (g.status === S.CANCELED)  { state = 'Final';   detail = 'Cancelled'; }
+    if      (outdated)                 { /* no score, no final */ }
+    else if (g.status === S.CANCELED)  { state = 'Final';   detail = 'Cancelled'; }
     else if (g.status === S.POSTPONED) { state = 'Final';   detail = 'Postponed'; }
     else if (g.status === S.SUSPENDED) { state = 'Live';    detail = 'Suspended'; }
-    else if (apbnIsDone(g) || apbnIsDue(g, now)) {
+    else if (apbnIsDone(g) || live || apbnIsDue(g, now)) {
         snap = pickApbnSnap(g, apbnPageSnap(g), live);
         if (snap) { state = snap.final ? 'Final' : 'Live'; detail = snap.final ? 'Final' : 'In Progress'; }
     }
     // Anything else (an unknown status, or "live" long after the start) stays on its start time: no score, no final
     else if (g.status !== S.PREVIEW) apbnLogOnce('game ' + g.id + ' has status ' + g.status + ' "' + g.text + '", showing its start time');
     return {
+        saved, outdated,
         gamePk: APBN_PK_BASE + g.id, gameNumber: 1, doubleHeader: 'N', gameType: 'R', gameDate: new Date(g.startMs).toISOString(),
         status: { abstractGameState: state, detailedState: detail },
         teams: { away: { team: apbnTeam(g.away) }, home: { team: apbnTeam(g.home) } },
@@ -1483,16 +1595,27 @@ function apbnToStatsGame(g, live) {
 }
 const APBN_PK_BASE = 900_000_000;   // keeps a WBSC game id from ever equaling an MLB gamePk
 
-// The season as Stats API "dates", with live scores filled in; teamId = just that club's games
+// The season as Stats API "dates", with live scores filled in; teamId = just that club's games.
+// saved = the page has failed for over 10 minutes and this is the last good one, with the dot. Then only the
+// games it can still be trusted on are usable; the others are marked outdated and their keys show Err.
 async function apbnDays(teamId) {
-    const games = (await cachedJson(apbnUrl('apbn'), apbnPageTtl(), fetchApbnPage))
-        .filter(g => !teamId || [g.home, g.away].some(s => APBN_TEAMS[s.code]?.id === Number(teamId)));
+    const url = apbnUrl('apbn');
+    let all, saved = false;
+    try { all = await cachedJson(url, apbnPageTtl(), fetchApbnPage); }
+    catch (err) {
+        if (!apbnGamesAt || Date.now() - apbnGamesAt >= SAVED_MAX_MS) throw err;
+        logQuiet('apbn-saved', 'APBN page failed — using the saved schedule:', err.message);
+        jsonFails.set(url, Date.now());   // draws the dot
+        all = apbnGames; saved = true;
+    }
+    const games = all.filter(g => !teamId || [g.home, g.away].some(s => APBN_TEAMS[s.code]?.id === Number(teamId)));
     const now  = Date.now();
-    const live = await Promise.all(games.map(g => apbnIsDue(g, now) ? fetchApbnLive(g) : null));
+    const live = saved ? games.map(g => { const seen = apbnSeen.get(g.id); return seen && seen.snap.final ? seen.snap : null; })
+                       : await Promise.all(games.map(g => apbnIsDue(g, now) ? fetchApbnLive(g) : null));
     const days = new Map();
     games.forEach((g, i) => {
         if (!days.has(g.date)) days.set(g.date, []);
-        const day = days.get(g.date), row = apbnToStatsGame(g, live[i]);
+        const day = days.get(g.date), row = apbnToStatsGame(g, live[i], saved, saved && !apbnSavedOk(g));
         const pair = x => [x.teams.away.team.id, x.teams.home.team.id].sort().join();
         const first = apbnTeam(g.home).abbreviation !== 'TBD' && day.find(x => pair(x) === pair(row));
         if (first) { first.doubleHeader = row.doubleHeader = 'S'; row.gameNumber = 2; }
@@ -1559,7 +1682,7 @@ async function fetchTodayMinorGame(teamId) {
     const game = parseSchedule(pickSlate(data, date));
     if (game) return game;
     // Truly an off day — look ahead to the next scheduled game instead of a dead end
-    try { return await fetchNextGame(teamId, date); } catch (e) { return null; }
+    return fetchNextGame(teamId, date);
 }
 
 // ── Next scheduled game (shown on off days instead of a dead-end "No Game") ──
@@ -1589,7 +1712,7 @@ async function fetchNextGame(teamId, afterDate) {
             const startTBD  = g.status?.startTimeTBD || false;
             const time = startTBD ? 'TBD' : fmtTime(startISO);
             return {
-                state: 'nextgame', matchup, startISO, time, gamePk: g.gamePk, gameDate,
+                state: 'nextgame', saved: g.saved, outdated: g.outdated, matchup, startISO, time, gamePk: g.gamePk, gameDate,
                 isWinter: isWinterLeague(g?.teams?.home?.team?.league?.id),
                 homeSlug: toSlug(homeName), awaySlug: toSlug(awayName),
             };
@@ -1615,9 +1738,11 @@ function teamInfo(t, mlb) {
 }
 
 function parseSchedule(data, mlb) {
-    if (mlb) { const ss = splitSquadDay(data); if (ss) return ss; }
+    if (mlb) { const ss = splitSquadDay(data); if (ss) { ss.outdated = ss.ss.some(g => g.outdated); return ss; } }
     const game = parseScheduleCore(data, !!mlb);
     if (game) {
+        const raw = (data?.dates?.[0]?.games || []).find(x => x.gamePk === game.gamePk);
+        game.saved = !!raw?.saved; game.outdated = !!raw?.outdated;   // only ever set while a feed is down
         game.isMLB = !!mlb;
         if (game.otherGame) game.otherGame.isMLB = !!mlb;
         if (mlb) game.spring = isSpringGame((data?.dates?.[0]?.games || []).find(x => x.gamePk === game.gamePk));
@@ -2002,7 +2127,7 @@ function presentSplitSquad(context, cfg, game) {
         next[g.gamePk] = { state: g.state, awayRuns: g.awayRuns, homeRuns: g.homeRuns };
         const p = prev[g.gamePk];
         if (!p || p.state !== 'live') continue;
-        if (g.state === 'final') { boom = boom || g; continue; }
+        if (g.state === 'final') { if (!g.saved) boom = boom || g; continue; }
         if (g.state !== 'live') continue;
         const a = g.awayRuns > p.awayRuns, h = g.homeRuns > p.homeRuns;
         if ((a || h) && !flash) flash = { g, a, h, p };
@@ -2436,6 +2561,7 @@ function sortBoardKeys(contexts, order) {
 const boardDayCache = new Map(); // leagueId -> { at, games }
 const BOARD_DAY_TTL_MS = 20_000;
 const boardDayInflight = new Map(); // league key -> pending lookup
+const boardTried = new Map();       // league key -> URLs its last lookup asked for (for retryFailed)
 
 
 const boardDayKey = st => st.level === '1' ? 'mlb' : 'L' + st.leagueId;
@@ -2455,6 +2581,7 @@ async function fetchBoardDay(st) {
     // still pending joins it instead of starting another.
     if (boardDayInflight.has(key)) return boardDayInflight.get(key);
     const urls = new Set();
+    boardTried.set(key, urls);
     const p = depScope.run(urls, () => fetchBoardDayNow(st, key)).then(res => { boardDayCache.set(key, res); return res; });
     boardDayInflight.set(key, p);
     const done = () => { if (boardDayInflight.get(key) === p) boardDayInflight.delete(key); };
@@ -2487,6 +2614,7 @@ async function fetchBoardDayNow(st, key) {
     for (const g of (dateRow ? dateRow.games : [])) {
         const game = parseSchedule({ dates: [{ date: dateRow.date, games: [g] }] }, mlb);
         if (!game) continue;
+        if (game.outdated) game.state = 'outdated';   // this game's key shows Err
         if ((g.doubleHeader === 'Y' || g.doubleHeader === 'S') && g.gameNumber) game.gameLabel = 'G' + g.gameNumber;
         game.startMs = Date.parse(g.gameDate) || 0;
         if (futureDay && game.state === 'preview') game.state = 'nextgame';   // key shows the day (pregameWhen)
@@ -2503,12 +2631,12 @@ function scheduleBoard() {
     boardTimer = setTimeout(refreshBoard, 30_000);
 }
 
-async function refreshBoard() {
+async function refreshBoard(only) {   // only = one league's key (boardDayKey): redraw just its boards, outside the regular poll
     if (boardKeys.size === 0) return;
     // No "one refresh at a time" lock: a league whose request hangs must not stop the other
     // boards from refreshing (or a new key from drawing). The next refresh is armed up front
     // for the same reason; a source that is still pending is joined, not refetched.
-    scheduleBoard();
+    if (!only) scheduleBoard();
     try {
         const boards = new Map();   // same device + same settings
         for (const [ctx, k] of boardKeys) {
@@ -2522,7 +2650,7 @@ async function refreshBoard() {
             boards.get(id).keys.push(ctx);
         }
         const sources = new Map();   // one fetch per distinct source
-        for (const b of boards.values()) sources.set(boardDayKey(b.settings), b.settings);
+        for (const b of boards.values()) if (!only || boardDayKey(b.settings) === only) sources.set(boardDayKey(b.settings), b.settings);
         // Each source renders the moment its own fetch resolves, so one slow league
         // doesn't hold up the other boards.
         await Promise.all([...sources].map(async ([k, st]) => {
@@ -2574,6 +2702,7 @@ function renderBoardKey(context, game, st) {
     if (st.unset) { setKey(context, ['Select a', 'League in', 'Settings'], undefined, bg); return; }
     boardSlotGame.set(context, game);
     if (!game) { boardMemory.delete(context); setKey(context, ['No', 'Game'], undefined, bg); return; }
+    if (game.state === 'outdated') { keyDeps.delete(context); setKey(context, boardErrLines(st), undefined, bg); return; }
 
     const lines   = buildLines(game, { teamAbbr: 'MLB' });
     const spacing = lines.spacing || (lines.some(l => typeof l === 'object') ? 1.2 : 1.4);
@@ -2582,7 +2711,7 @@ function renderBoardKey(context, game, st) {
     const mem     = { gamePk: game.gamePk, state: game.state, awayRuns: game.awayRuns, homeRuns: game.homeRuns, finalAt: same ? prev.finalAt : null };
     boardMemory.set(context, mem);
 
-    if (same && prev.state === 'live' && game.state === 'final') {
+    if (same && prev.state === 'live' && game.state === 'final' && !game.saved) {
         mem.finalAt = Date.now();
         const homeWon = game.homeRuns >= game.awayRuns;
         const name  = homeWon ? game.homeName : game.awayName;

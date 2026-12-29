@@ -7,6 +7,7 @@ Full version history for Live MLB Scores, newest first. The [README](README.md) 
 - Nicaragua key presses: a press opens the game's box score on the league's site (in Spanish), or its YouTube stream once the game starts, if the league has posted one. Custom Link works too
 - MLB's data doesn't include this league, so its scores come from the league's own site and the WBSC's live game feed (unofficial). If that source has trouble, only the Nicaragua keys are affected
 - Team search ignores accents: "boer" finds Bóer and "leon" finds León
+- If a league's data stops responding, keys with no game on now keep your schedule, next game, or final score with the small amber dot for up to a day, instead of switching to `Err` after 10 minutes. A live game still shows `Err` after 10 minutes, so you never see an old score as current. Keys also recover faster after a brief connection drop
 - New plugin icon
 
 **v2.0.2.0**
