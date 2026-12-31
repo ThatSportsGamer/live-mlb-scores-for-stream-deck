@@ -529,7 +529,7 @@ function liveInnLine(outs, innText) {
 // ── Build key display lines ────────────────────────────────────────────────
 function buildLines(game, cfg) {
     const abbr = cfg.teamAbbr || 'MLB';
-    if (!game) return offseasonLines(abbr);
+    if (!game) return noGameLines(abbr, cfg.teamLeagueId);
 
     // Upcoming games (today, or the next one on an off day): stacked layout —
     // away / @ home / day / time, same as the NFL, CFB, NHL and NBA plugins.
@@ -1044,6 +1044,28 @@ function slateLeagueId(data) {
         if (id) return id;
     }
     return 0;
+}
+// ── Winter season dates ──
+// One season covers all of the winter leagues, through the Caribbean Series. The dates come from the feed once
+// or twice a day, in the background and outside the keys' own lookups: a failure here never delays a key or
+// marks it stale, and typical dates stand in until the feed answers.
+const WINTER_PLAYOFF_LEAGUES = [131, 132, 133, 135, 595, 900000];   // LIDOM, LMP, LBPRC, LVBP, ABL, APBN
+const WINTER_SEASON_MS = 12 * 3600_000;
+const winterSeason = { year: 0, at: 0, tried: 0, start: '', end: '' };
+function winterSeasonOn(leagueId) {
+    if (!WINTER_PLAYOFF_LEAGUES.includes(Number(leagueId))) return false;
+    const today = scheduleDate(), now = Date.now();
+    const year = Number(today.slice(0, 4)) - (Number(today.slice(5, 7)) < 7 ? 1 : 0);   // a season is named for the year it starts in
+    if (winterSeason.year !== year) Object.assign(winterSeason, { year, at: 0, tried: 0, start: year + '-10-01', end: (year + 1) + '-02-10' });
+    if (now - winterSeason.at > WINTER_SEASON_MS && now - winterSeason.tried > 5 * 60_000) {
+        winterSeason.tried = now;
+        httpsGetJson('https://statsapi.mlb.com/api/v1/seasons?sportId=17&season=' + year).then(d => {
+            const s = d?.seasons?.[0], ok = x => /^\d{4}-\d\d-\d\d$/.test(x || '');
+            if (winterSeason.year !== year || !ok(s?.seasonStartDate) || !ok(s?.seasonEndDate)) return;
+            Object.assign(winterSeason, { at: Date.now(), start: s.seasonStartDate, end: s.seasonEndDate });
+        }).catch(e => logQuiet('winter-season', 'Winter season dates unavailable:', e.message));
+    }
+    return today >= winterSeason.start && today <= winterSeason.end;
 }
 // YYYY-MM-DD plus n days, by calendar (host timezone and DST can't matter).
 function addDays(ymd, n) {
@@ -2065,6 +2087,15 @@ function offseasonLines(name) {
     return [{ text: name, fs }, { text: 'Offseason', fs: PRE_DAY_FS, color: PRE_DAY_COLOR }];
 }
 
+// Nothing scheduled in the look-ahead. A winter league posts its playoff rounds late, or as TBD vs. TBD
+// (which a team lookup doesn't return), so an empty schedule there isn't the offseason until the winter
+// season is over: the key says "No Game" until then.
+function noGameLines(name, leagueId) {
+    const lines = offseasonLines(name);
+    if (winterSeasonOn(leagueId)) lines[1].text = 'No Game';
+    return lines;
+}
+
 // Spring training day line, in green: "ST Today" on game day, otherwise "ST Thu 2/26"
 // (always the short day + date, since "ST Wednesday" doesn't fit). A split-squad
 // doubleheader adds the game number; the line shrinks if it would run past the edge.
@@ -2684,13 +2715,13 @@ async function refreshBoard(only) {   // only = one league's key (boardDayKey): 
     }
 }
 
-// Offseason board: the first key names the league over "Offseason"; the others are blank
+// Offseason board: the first key names the league over "Offseason" (or "No Game", see noGameLines); the others are blank
 // (a press still refreshes and opens the league's scores page, like "No Game").
 function renderBoardOffseason(context, first, st) {
     if (flashing.has(context)) return;
     boardSlotGame.set(context, null);
     boardMemory.delete(context);
-    const lines = first ? offseasonLines(BOARD_ERR_LABELS[String(st.level)] || 'MLB') : [{ text: '', fs: 16 }];
+    const lines = first ? noGameLines(BOARD_ERR_LABELS[String(st.level)] || 'MLB', st.leagueId) : [{ text: '', fs: 16 }];
     setKey(context, lines, 1.4, resolveBgColor(st));
 }
 

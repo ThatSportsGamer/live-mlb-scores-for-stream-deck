@@ -31,7 +31,7 @@ Live MLB Scores 2.0 combines and expands upon **Live MLB Scores**, **Live MiLB S
 
 - **Live scores.** Both scores, the inning with an up or down arrow, and the outs as two dots.
 - **Before the game.** The two teams stacked (`ATL` over `@ NYM`) with the start time.
-- **Off days.** No dead-end "No Game" here. The key shows your team's next game with its day and time. If there's nothing in the next two weeks, the key shows your team over "Offseason", and a press opens its schedule.
+- **Off days.** No dead-end "No Game" here. The key shows your team's next game with its day and time. If there's nothing in the next two weeks, the key shows your team over "Offseason", and a press opens its schedule. Winter league keys show "No Game" instead until the winter season ends in February, because those leagues often post playoff games late.
 - **Final scores.** The final with a "Final" label, plus fireworks across the key in the winner's color. Minor-league teams use their MLB parent club's color, Nicaraguan teams use their own, and any team without a color on file gets gold.
 - **Run flash.** The key blinks in the scoring team's color, then shows who scored. Australian Baseball League clubs flash their logo instead.
 - **Press to watch or follow.** Press a key to open the game on Gameday, in a stream where one's available, or on any link you like (your regional sports network, for example).
@@ -105,7 +105,7 @@ The **Live MLB Scoreboard** action turns a group of keys into one scoreboard for
 2. Under **League or Level**, pick MLB or any other league above.
 3. Add more Scoreboard keys. Every Scoreboard key with the same settings joins the same board, even if the keys don't touch, and the games fill in the order you choose.
 
-Each game gets its own key, in start-time order, with the same run flashes and final-score fireworks as a team key. If a league has no games today, the board shows its next game day within the next two weeks. With nothing in that window, the first key shows the league over "Offseason" and the rest stay blank.
+Each game gets its own key, in start-time order, with the same run flashes and final-score fireworks as a team key. If a league has no games today, the board shows its next game day within the next two weeks. With nothing in that window, the first key shows the league over "Offseason" (or "No Game" during the winter league season) and the rest stay blank.
 
 A few handy options:
 
@@ -129,6 +129,7 @@ A few handy options:
 - MLB's data doesn't include this league, so its scores come from the league's own site and the WBSC's live game feed (unofficial). If that source has trouble, only the Nicaragua keys are affected
 - Team search ignores accents: "boer" finds Bóer and "leon" finds León
 - If a league's data stops responding, keys with no game on now keep your schedule, next game, or final score with the small amber dot for up to a day, instead of switching to `Err` after 10 minutes. A live game still shows `Err` after 10 minutes, so you never see an old score as current. Keys also recover faster after a brief connection drop
+- Winter leagues: a key with nothing scheduled in the next two weeks now shows "No Game" instead of "Offseason" until the winter season ends in February. Those leagues often post playoff games late, so an empty schedule doesn't mean the season is over
 - New plugin icon
 
 **v2.0.2.0**
